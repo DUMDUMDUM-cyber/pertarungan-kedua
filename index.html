@@ -618,6 +618,10 @@
             </div>
 
             <!-- Tombol Mulai -->
+            <div class="flex gap-2" style="margin-bottom:8px">
+                <button type="button" data-snd="music" class="snd-btn flex-1 px-4 py-3 rounded-xl font-bold text-sm bg-[#2b180a] text-amber-200 cursor-pointer">🎵 Musik: Nyala</button>
+                <button type="button" data-snd="fx" class="snd-btn flex-1 px-4 py-3 rounded-xl font-bold text-sm bg-[#2b180a] text-amber-200 cursor-pointer">💥 Efek: Nyala</button>
+            </div>
             <button id="adventureBtn" type="button" class="w-full py-3 rounded-xl font-anime text-2xl tracking-wider cursor-pointer">🗺️ MODE PETUALANGAN</button>
             <button id="startGameBtn" class="wanted-btn w-full py-3 rounded-xl font-anime text-2xl sm:text-3xl text-amber-200 tracking-widest cursor-pointer">
                 ⚔️ MULAI PERTARUNGAN! ⚔️
@@ -723,6 +727,10 @@
                 <button id="resumeBtn" class="wanted-btn w-full py-3 rounded-xl font-anime text-2xl text-amber-200 tracking-wider cursor-pointer">▶️ LANJUT</button>
                 <button id="pauseRestartBtn" class="px-4 py-3 rounded-xl font-bold text-sm bg-[#2b180a] text-amber-200 hover:bg-[#4a3219] cursor-pointer">🔄 Ulang dari Awal</button>
                 <button id="menuBtn" class="px-4 py-3 rounded-xl font-bold text-sm bg-[#2b180a] text-amber-200 hover:bg-[#4a3219] cursor-pointer">🏠 Ganti Karakter</button>
+                <div class="flex gap-2">
+                    <button type="button" data-snd="music" class="snd-btn flex-1 px-4 py-3 rounded-xl font-bold text-sm bg-[#2b180a] text-amber-200 cursor-pointer">🎵 Musik: Nyala</button>
+                    <button type="button" data-snd="fx" class="snd-btn flex-1 px-4 py-3 rounded-xl font-bold text-sm bg-[#2b180a] text-amber-200 cursor-pointer">💥 Efek: Nyala</button>
+                </div>
             </div>
         </div>
     </div>
@@ -871,241 +879,505 @@ const CHARACTER_ROSTER = {
 };
 
 // --- SISTEM AUDIO SINTETIS (WEB AUDIO API) ---
+// Semua suara dibuat dengan kode (tanpa berkas audio): efek langsung, musik dirender sekali lalu diputar berulang.
+const SND_KEY = 'gld_suara_v1';
 class SoundFX {
     constructor() {
         this.ctx = null;
-        this.enabled = true;
+        this.enabled = true;   // efek suara
+        this.musicOn = true;   // musik
+        this.live = 0;         // suara yang sedang berbunyi
+        this.last = {};
+        this.swing = false;    // ayunan serangan dasar: desir angin, bukan bunyi kena
+        try {
+            const d = JSON.parse(localStorage.getItem(SND_KEY));
+            if (d) { this.enabled = d.fx !== false; this.musicOn = d.music !== false; }
+        } catch (e) { /* penyimpanan diblokir */ }
     }
+
+    store() { try { localStorage.setItem(SND_KEY, JSON.stringify({ fx: this.enabled, music: this.musicOn })); } catch (e) { /* diblokir */ } }
 
     init() {
         if (!this.ctx) {
-            const AudioContext = window.AudioContext || window.webkitAudioContext;
-            if (AudioContext) {
-                this.ctx = new AudioContext();
-            }
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return;
+            const c = this.ctx = new AC();
+            // Kompresor menjaga suara tidak pecah saat banyak efek bersamaan
+            const comp = c.createDynamicsCompressor();
+            comp.threshold.value = -14; comp.ratio.value = 5; comp.attack.value = 0.003; comp.release.value = 0.18;
+            comp.connect(c.destination);
+            this.out = c.createGain(); this.out.gain.value = 0.85; this.out.connect(comp);
+            this.musicBus = c.createGain(); this.musicBus.gain.value = 0; this.musicBus.connect(comp);
+            const n = c.sampleRate, b = this.noiseBuf = c.createBuffer(1, n, n), d = b.getChannelData(0);
+            for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
         }
-        if (this.ctx && this.ctx.state === 'suspended') {
-            this.ctx.resume();
-        }
+        if (this.ctx.state !== 'running' && !document.hidden) this.ctx.resume().catch(() => {});
     }
 
+    // Boleh berbunyi? Suara yang sama dijarangkan supaya jurus beruntun tidak jadi bising & berat
+    ok(name, gap = 0.04) {
+        if (!this.enabled) return false;
+        this.init();
+        if (!this.ctx) return false;
+        const now = this.ctx.currentTime;
+        if (this.live > 48 || now - (this.last[name] ?? -9) < gap) return false;
+        this.last[name] = now;
+        return true;
+    }
+    play(src, tail, t, d, v, a = 0.004) {
+        const g = this.ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(v, t + a);
+        g.gain.exponentialRampToValueAtTime(0.001, t + d);
+        tail.connect(g); g.connect(this.out);
+        this.live++;
+        src.onended = () => { this.live--; g.disconnect(); };
+        return g;
+    }
+    tone(type, from, to, v, d, at = 0, a) {
+        const t = this.ctx.currentTime + at, o = this.ctx.createOscillator();
+        o.type = type;
+        o.frequency.setValueAtTime(from, t);
+        if (to !== from) o.frequency.exponentialRampToValueAtTime(to, t + d);
+        this.play(o, o, t, d, v, a);
+        o.start(t); o.stop(t + d + 0.02);
+        return o;
+    }
+    noise(type, from, to, v, d, at = 0, q = 0.8, a) {
+        const t = this.ctx.currentTime + at, s = this.ctx.createBufferSource(), f = this.ctx.createBiquadFilter();
+        s.buffer = this.noiseBuf; s.loop = true;
+        f.type = type; f.Q.value = q;
+        f.frequency.setValueAtTime(from, t);
+        f.frequency.exponentialRampToValueAtTime(to, t + d);
+        s.connect(f);
+        this.play(s, f, t, d, v, a);
+        s.start(t, Math.random() * 0.8); s.stop(t + d + 0.02);
+    }
+    // Rangkaian nada: [frekuensi, mulai, lama]
+    notes(list, type, v) { for (const [f, at, d] of list) this.tone(type, f, f, v, d, at); }
+
+    // --- Pukulan & ayunan ---
     playPunch(heavy = false) {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const now = this.ctx.currentTime;
-        const osc = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        osc.type = heavy ? 'sawtooth' : 'triangle';
-        osc.frequency.setValueAtTime(heavy ? 140 : 190, now);
-        osc.frequency.exponentialRampToValueAtTime(38, now + (heavy ? 0.22 : 0.12));
-        gain.gain.setValueAtTime(heavy ? 0.45 : 0.3, now);
-        gain.gain.exponentialRampToValueAtTime(0.01, now + (heavy ? 0.24 : 0.13));
-        osc.connect(gain);
-        gain.connect(this.ctx.destination);
-        osc.start(now);
-        osc.stop(now + (heavy ? 0.25 : 0.14));
+        if (this.swing) return this.playWhoosh(heavy);
+        if (!this.ok('punch' + heavy)) return;
+        const p = 0.92 + Math.random() * 0.16;
+        this.tone('sine', (heavy ? 170 : 220) * p, 42, heavy ? 0.6 : 0.4, heavy ? 0.24 : 0.13);
+        this.noise('lowpass', heavy ? 1900 : 2600, 260, heavy ? 0.4 : 0.26, heavy ? 0.13 : 0.07);
     }
-
+    playWhoosh(heavy = false) {
+        if (!this.ok('whoosh')) return;
+        const p = 0.9 + Math.random() * 0.25;
+        this.noise('bandpass', (heavy ? 420 : 700) * p, (heavy ? 1500 : 2300) * p, heavy ? 0.95 : 0.65, heavy ? 0.24 : 0.15, 0, 1.2, heavy ? 0.07 : 0.03);
+    }
+    // Pukulan bersih yang kena: makin sakit makin berat, combo makin panjang makin tinggi nadanya
+    playHit(damage, heavy, combo, blade) {
+        if (!this.ok('hit')) return;
+        const k = Math.min(1, damage / 150), up = 1 + Math.min(combo, 12) * 0.045;
+        this.tone('sine', (250 - k * 80) * up, 40, 0.42 + k * 0.25, 0.12 + k * 0.14);
+        this.noise('lowpass', 3600 - k * 1200, 300, 0.32 + k * 0.2, 0.06 + k * 0.08);
+        if (blade) { this.noise('highpass', 5200, 2400, 0.24, 0.12); this.tone('triangle', 2300 * up, 1500, 0.09, 0.14); }
+        else this.tone('square', 130 * up, 60, 0.13, 0.07);
+        if (heavy) { this.tone('sine', 92, 30, 0.6, 0.42); this.noise('lowpass', 900, 90, 0.42, 0.36, 0.01); }
+        if (combo >= 3) this.tone('triangle', 520 * Math.pow(2, Math.min(combo - 3, 9) / 12), 520 * Math.pow(2, Math.min(combo - 3, 9) / 12), 0.12, 0.12);
+    }
     playSlash(heavy = false) {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const now = this.ctx.currentTime;
-        const bufferSize = this.ctx.sampleRate * (heavy ? 0.28 : 0.16);
-        const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-        const data = buffer.getChannelData(0);
-        for (let i = 0; i < bufferSize; i++) {
-            data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.35));
-        }
-        const noise = this.ctx.createBufferSource();
-        noise.buffer = buffer;
-
-        const filter = this.ctx.createBiquadFilter();
-        filter.type = 'bandpass';
-        filter.frequency.setValueAtTime(heavy ? 1800 : 2400, now);
-        filter.frequency.exponentialRampToValueAtTime(450, now + (heavy ? 0.26 : 0.15));
-
-        const gain = this.ctx.createGain();
-        gain.gain.setValueAtTime(heavy ? 0.5 : 0.32, now);
-        gain.gain.exponentialRampToValueAtTime(0.01, now + (heavy ? 0.27 : 0.16));
-
-        noise.connect(filter);
-        filter.connect(gain);
-        gain.connect(this.ctx.destination);
-        noise.start(now);
+        if (!this.ok('slash' + heavy)) return;
+        const d = heavy ? 0.3 : 0.17;
+        this.noise('bandpass', heavy ? 5200 : 6200, heavy ? 900 : 1500, heavy ? 0.6 : 0.4, d, 0, 1.1);
+        this.tone('triangle', heavy ? 1900 : 2500, heavy ? 1300 : 1900, heavy ? 0.1 : 0.06, d * 1.3);
     }
-
     playRubberStretch() {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const now = this.ctx.currentTime;
-        const osc = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(160, now);
-        osc.frequency.exponentialRampToValueAtTime(520, now + 0.11);
-        osc.frequency.exponentialRampToValueAtTime(210, now + 0.22);
-        gain.gain.setValueAtTime(0.28, now);
-        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.23);
-        osc.connect(gain);
-        gain.connect(this.ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.24);
+        if (!this.ok('rubber', 0.07)) return;
+        const o = this.tone('triangle', 150, 620, 0.32, 0.16);
+        const lfo = this.ctx.createOscillator(), g = this.ctx.createGain(), t = this.ctx.currentTime;
+        lfo.frequency.value = 34; g.gain.value = 45; lfo.connect(g); g.connect(o.frequency); lfo.start(t); lfo.stop(t + 0.2);
+        this.tone('sine', 560, 170, 0.28, 0.16, 0.14);
     }
 
-    // K.O.: dentuman rendah; slam = hantaman ke lantai + gong
-    playKO(slam = false) {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const now = this.ctx.currentTime;
-        const tone = (type, from, to, vol, dur) => {
-            const o = this.ctx.createOscillator(), g = this.ctx.createGain();
-            o.type = type;
-            o.frequency.setValueAtTime(from, now);
-            o.frequency.exponentialRampToValueAtTime(to, now + dur);
-            g.gain.setValueAtTime(vol, now);
-            g.gain.exponentialRampToValueAtTime(0.001, now + dur);
-            o.connect(g);
-            g.connect(this.ctx.destination);
-            o.start(now);
-            o.stop(now + dur + 0.02);
-        };
-        tone('sine', slam ? 120 : 210, 28, 0.55, slam ? 0.7 : 0.45);
-        if (slam) { tone('triangle', 196, 188, 0.22, 1.5); tone('sine', 311, 300, 0.12, 1.2); tone('sine', 467, 455, 0.07, 0.9); }
-        else tone('sawtooth', 900, 60, 0.2, 0.3);
+    // --- Tangkisan: bunyi mengikuti jenis perisai karakter ---
+    playBlock(id) {
+        if (!this.ok('block', 0.06)) return;
+        const [pose, mat] = GUARDS[id] || ['cross', ''];
+        this.tone('sine', 190, 75, 0.36, 0.12);
+        if (pose === 'blade' || mat === 'plate' || mat === 'steel') {
+            for (const f of [1180, 1730, 2790]) this.tone('triangle', f, f * 0.98, 0.11, 0.24);
+            this.noise('highpass', 4200, 6500, 0.24, 0.05);
+        } else if (mat === 'rubber' || mat === 'mochi' || mat === 'fluff') this.tone('triangle', 210, 390, 0.26, 0.15);
+        else if (mat === 'fire') this.noise('lowpass', 1400, 280, 0.42, 0.24);
+        else if (mat === 'water') { this.noise('bandpass', 700, 1700, 0.34, 0.2, 0, 2); this.tone('sine', 420, 760, 0.14, 0.12, 0.05); }
+        else { this.tone('triangle', 660, 640, 0.13, 0.2); this.noise('bandpass', 1600, 700, 0.26, 0.09); }
     }
-
     playHakiClash(parry = false) {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const now = this.ctx.currentTime;
-        const osc1 = this.ctx.createOscillator();
-        const osc2 = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        osc1.type = 'sawtooth';
-        osc2.type = 'square';
-        osc1.frequency.setValueAtTime(parry ? 880 : 320, now);
-        osc1.frequency.exponentialRampToValueAtTime(65, now + 0.35);
-        osc2.frequency.setValueAtTime(parry ? 1320 : 180, now);
-        osc2.frequency.exponentialRampToValueAtTime(45, now + 0.35);
-        gain.gain.setValueAtTime(0.45, now);
-        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.36);
-        osc1.connect(gain);
-        osc2.connect(gain);
-        gain.connect(this.ctx.destination);
-        osc1.start(now);
-        osc2.start(now);
-        osc1.stop(now + 0.37);
-        osc2.stop(now + 0.37);
-    }
-
-    playFireBurst() {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const now = this.ctx.currentTime;
-        const bufferSize = this.ctx.sampleRate * 0.45;
-        const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-        const data = buffer.getChannelData(0);
-        for (let i = 0; i < bufferSize; i++) {
-            data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.5));
+        if (!this.ok('clash' + parry, 0.06)) return;
+        if (parry) {
+            for (const [f, v] of [[880, 0.2], [1318, 0.16], [2217, 0.1]]) this.tone('triangle', f, f * 0.985, v, 0.55);
+            this.noise('highpass', 3200, 7800, 0.34, 0.12);
+            this.tone('sine', 240, 50, 0.45, 0.25);
+            return;
         }
-        const noise = this.ctx.createBufferSource();
-        noise.buffer = buffer;
-        const filter = this.ctx.createBiquadFilter();
-        filter.type = 'lowpass';
-        filter.frequency.setValueAtTime(950, now);
-        filter.frequency.exponentialRampToValueAtTime(140, now + 0.45);
-        const gain = this.ctx.createGain();
-        gain.gain.setValueAtTime(0.6, now);
-        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.45);
-        noise.connect(filter);
-        filter.connect(gain);
-        gain.connect(this.ctx.destination);
-        noise.start(now);
+        this.tone('sawtooth', 300, 55, 0.24, 0.3);
+        this.tone('sine', 130, 32, 0.6, 0.42);
+        this.noise('lowpass', 2300, 160, 0.42, 0.26);
     }
 
-    playPickup(big = false) {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        (big ? [523.25, 659.25, 880] : [587.33, 880]).forEach((freq, idx) => {
-            const now = this.ctx.currentTime + idx * 0.07;
-            const osc = this.ctx.createOscillator();
-            const gain = this.ctx.createGain();
-            osc.type = 'triangle';
-            osc.frequency.setValueAtTime(freq, now);
-            gain.gain.setValueAtTime(0.22, now);
-            gain.gain.exponentialRampToValueAtTime(0.01, now + 0.16);
-            osc.connect(gain);
-            gain.connect(this.ctx.destination);
-            osc.start(now);
-            osc.stop(now + 0.17);
-        });
+    // --- Unsur ---
+    playFireBurst() {
+        if (!this.ok('fire', 0.07)) return;
+        this.noise('lowpass', 480, 1700, 0.5, 0.2, 0, 0.7, 0.05);
+        this.noise('lowpass', 1500, 130, 0.62, 0.5, 0.1);
+        this.tone('sine', 110, 36, 0.4, 0.4, 0.05);
     }
+    playLightning() {
+        if (!this.ok('zap', 0.07)) return;
+        for (let i = 0; i < 3; i++) this.noise('highpass', 2400 + Math.random() * 2600, 900, 0.36 - i * 0.08, 0.06, i * 0.05 + Math.random() * 0.015);
+        this.tone('sawtooth', 1500, 90, 0.2, 0.24);
+        this.noise('lowpass', 420, 70, 0.5, 0.6, 0.06);
+    }
+    playRoomWarp() {
+        if (!this.ok('warp', 0.07)) return;
+        this.tone('sine', 210, 940, 0.26, 0.28);
+        this.tone('sine', 316, 1410, 0.12, 0.34, 0.04);
+        this.noise('bandpass', 500, 3200, 0.16, 0.3, 0, 3, 0.12);
+    }
+
+    // --- Ultimate & K.O. ---
+    playUltCharge() {
+        if (!this.ok('ult', 0.3)) return;
+        this.tone('sine', 78, 38, 0.6, 0.35);
+        this.tone('sawtooth', 95, 620, 0.17, 0.66, 0, 0.45);
+        this.noise('bandpass', 260, 5200, 0.42, 0.66, 0, 1.6, 0.5);
+        for (let i = 0; i < 5; i++) this.tone('triangle', 440 * Math.pow(2, i * 3 / 12), 440 * Math.pow(2, i * 3 / 12), 0.12, 0.13, 0.08 + i * 0.1);
+        this.tone('sine', 120, 30, 0.7, 0.5, 0.66);
+        this.noise('lowpass', 3000, 120, 0.5, 0.42, 0.66);
+    }
+    playUltHit() {
+        if (!this.ok('ulthit', 0.12)) return;
+        this.tone('sine', 105, 24, 0.85, 0.9);
+        this.noise('lowpass', 2700, 60, 0.72, 0.95);
+        this.noise('highpass', 5200, 1500, 0.3, 0.16);
+    }
+    playKO(slam = false) {
+        if (!this.ok('ko' + slam, 0.2)) return;
+        if (!slam) {
+            this.tone('sine', 230, 26, 0.75, 0.6);
+            this.tone('sawtooth', 950, 55, 0.2, 0.34);
+            this.noise('highpass', 6200, 1100, 0.45, 0.22);
+            return;
+        }
+        this.tone('sine', 125, 24, 0.9, 0.85);
+        this.noise('lowpass', 1500, 60, 0.7, 0.75);
+        for (const [f, v, d] of [[196, 0.22, 1.7], [311, 0.13, 1.4], [467, 0.08, 1.1]]) this.tone('triangle', f, f * 0.97, v, d);
+        this.playCrowd(0.32, 2.4);
+    }
+    // Sorak penonton
+    playCrowd(v = 0.3, d = 2.2) {
+        if (!this.ok('crowd', 1)) return;
+        this.noise('bandpass', 620, 980, v * 2.2, d, 0, 0.7, d * 0.22);
+        this.noise('bandpass', 1500, 1900, v * 1.3, d * 0.9, 0.05, 1.2, d * 0.25);
+        for (let i = 0; i < 5; i++) { const f = 330 + Math.random() * 380; this.tone('triangle', f, f * (1.1 + Math.random() * 0.5), v * 0.07, 0.45 + Math.random() * 0.5, 0.1 + Math.random() * d * 0.5, 0.15); }
+        for (let i = 0; i < 2; i++) this.tone('sine', 1500, 2500, v * 0.12, 0.28, 0.5 + i * 0.5 + Math.random() * 0.3, 0.06);
+    }
+
+    // --- Gerak ---
+    playStep(v = 1) { if (this.ok('step', 0.1)) this.noise('lowpass', 520 + Math.random() * 240, 150, 0.4 * v, 0.07); }
+    playJump(second = false) {
+        if (!this.ok('jump', 0.08)) return;
+        this.tone('sine', second ? 330 : 210, second ? 720 : 480, 0.24, 0.16);
+        this.noise('bandpass', 600, 1500, 0.35, 0.13, 0, 1.2, 0.03);
+    }
+    playLand(v = 1) { if (this.ok('land', 0.08)) { this.tone('sine', 135, 48, 0.3 * v, 0.11); this.noise('lowpass', 720, 140, 0.25 * v, 0.11); } }
+    playDash() { if (this.ok('dash', 0.08)) { this.noise('bandpass', 500, 3300, 1, 0.22, 0, 1.3, 0.05); this.tone('sine', 260, 120, 0.15, 0.13); } }
+
+    // --- Item, status, dan aba-aba ---
+    playPickup(big = false) {
+        if (!this.ok('pick')) return;
+        this.notes(big ? [[523, 0, 0.13], [659, 0.07, 0.13], [784, 0.14, 0.13], [1047, 0.21, 0.36]] : [[659, 0, 0.11], [988, 0.08, 0.26]], 'triangle', 0.24);
+    }
+    playHeal() { if (this.ok('heal')) this.notes([[523, 0, 0.18], [698, 0.08, 0.18], [880, 0.16, 0.2], [1047, 0.24, 0.42]], 'sine', 0.25); }
+    playTrap() { if (this.ok('trap')) { this.notes([[392, 0, 0.13], [370, 0.11, 0.13], [277, 0.22, 0.42]], 'square', 0.12); this.tone('sine', 150, 45, 0.45, 0.3); } }
+    playSlow() { if (this.ok('slow')) this.tone('sawtooth', 420, 70, 0.28, 0.75); }
+    playBomb() { if (this.ok('bomb')) { this.tone('sine', 140, 26, 0.85, 0.7); this.noise('lowpass', 2300, 70, 0.75, 0.75); } }
+    playIce() {
+        if (!this.ok('ice', 0.1)) return;
+        for (let i = 0; i < 6; i++) { const f = 1700 + Math.random() * 2400; this.tone('sine', f, f, 0.1, 0.24, i * 0.035); }
+        this.noise('highpass', 3500, 7500, 0.25, 0.22);
+    }
+    playStun() { if (this.ok('stun', 0.3)) for (let i = 0; i < 5; i++) this.tone('sine', i % 2 ? 1180 : 1480, i % 2 ? 1480 : 1180, 0.17, 0.12, 0.05 + i * 0.13); }
+    playGuard() { if (this.ok('guard', 0.12)) this.noise('bandpass', 900, 1700, 0.5, 0.07); }
+    playDeny() { if (this.ok('deny', 0.18)) this.notes([[165, 0, 0.09], [131, 0.1, 0.14]], 'square', 0.18); }
+    playHakiFull() { if (this.ok('full', 0.5)) { this.notes([[587, 0, 0.18], [880, 0.09, 0.18], [1175, 0.18, 0.5]], 'triangle', 0.28); this.noise('bandpass', 700, 4200, 0.35, 0.42, 0, 2, 0.3); } }
+    playTick(last = false) { if (this.ok('tick', 0.3)) this.tone('square', last ? 1320 : 880, last ? 1320 : 880, 0.17, 0.07); }
+    playGong() {
+        if (!this.ok('gong', 0.3)) return;
+        for (const [f, v, d] of [[147, 0.34, 1.5], [220, 0.2, 1.2], [349, 0.12, 0.9], [523, 0.06, 0.6]]) this.tone('triangle', f, f * 0.985, v, d);
+        this.noise('bandpass', 1900, 600, 0.2, 0.3);
+    }
+    playFight() {
+        if (!this.ok('fight', 0.3)) return;
+        for (const f of [294, 440, 587]) this.tone('sawtooth', f, f, 0.12, 0.42);
+        this.tone('sine', 150, 38, 0.65, 0.4); this.noise('lowpass', 3200, 200, 0.4, 0.22);
+    }
+    playClick() { if (this.ok('click', 0.05)) { this.tone('triangle', 760, 1020, 0.15, 0.06); this.noise('highpass', 3000, 5000, 0.07, 0.02); } }
 
     playVictory() {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const notes = [392.00, 493.88, 587.33, 783.99];
-        notes.forEach((freq, idx) => {
-            const now = this.ctx.currentTime + idx * 0.11;
-            const osc = this.ctx.createOscillator();
-            const gain = this.ctx.createGain();
-            osc.type = 'triangle';
-            osc.frequency.setValueAtTime(freq, now);
-            gain.gain.setValueAtTime(0.28, now);
-            gain.gain.exponentialRampToValueAtTime(0.01, now + 0.35);
-            osc.connect(gain);
-            gain.connect(this.ctx.destination);
-            osc.start(now);
-            osc.stop(now + 0.36);
-        });
+        if (!this.ok('win', 0.5)) return;
+        const b = 0.13, m = [[392, 0, 1], [392, 1, 1], [392, 2, 1], [523, 3, 3], [466, 6, 2], [523, 8, 1.4], [587, 9.5, 1.4], [659, 11, 6]];
+        for (const [f, at, d] of m) { this.tone('sawtooth', f, f, 0.11, d * b + 0.1, at * b); this.tone('triangle', f * 1.5, f * 1.5, 0.1, d * b + 0.1, at * b); this.tone('triangle', f / 2, f / 2, 0.16, d * b + 0.1, at * b); }
+        this.noise('highpass', 6000, 3500, 0.22, 0.8, 11 * b);
+        this.playCrowd(0.3, 2.8);
     }
-
-    playLightning() {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const now = this.ctx.currentTime;
-        const osc = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(1450, now);
-        osc.frequency.exponentialRampToValueAtTime(120, now + 0.32);
-        gain.gain.setValueAtTime(0.38, now);
-        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.33);
-        osc.connect(gain);
-        gain.connect(this.ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.34);
-    }
-
-    playRoomWarp() {
-        if (!this.enabled) return;
-        this.init();
-        if (!this.ctx) return;
-        const now = this.ctx.currentTime;
-        const osc = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(220, now);
-        osc.frequency.exponentialRampToValueAtTime(880, now + 0.25);
-        gain.gain.setValueAtTime(0.3, now);
-        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.26);
-        osc.connect(gain);
-        gain.connect(this.ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.27);
-    }
+    playLose() { if (this.ok('lose', 0.5)) this.notes([[392, 0, 0.32], [349, 0.26, 0.32], [311, 0.52, 0.32], [262, 0.78, 1]], 'triangle', 0.24); }
 }
 
 const sfx = new SoundFX();
+
+// =====================================================================
+// --- MUSIK: gubahan asli, satu lagu per arena + menu, peta, dan bos ---
+// =====================================================================
+// mel: 8 birama x 8 ketukan. 1-9 = derajat tangga nada, a b c = 10 11 12, '-' = tahan, '.' = diam
+const SCALES = { mayor: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10], harmonik: [0, 2, 3, 5, 7, 8, 11], frigia: [0, 1, 4, 5, 7, 8, 10] };
+const SONGS = {
+    menu:       { bpm: 122, root: 50, sc: 'mayor', ch: '15641451', lead: 'brass', beat: 'march', mel: ['5-3-5-8-', '7-5-2-5-', '6-5-6-8-', 'b-a-8-6-', '5-3-5-8-', 'b-a-b-8-', '7-8-9-7-', '8---5.5.'] },
+    peta:       { bpm: 106, root: 55, sc: 'mayor', ch: '14156451', lead: 'flute', beat: 'soft', mel: ['1-2-3-5-', '6-8-6-4-', '5-3-1-3-', '2---5---', '6-8-a-8-', '6---4-6-', '7-5-2-7-', '8---.5..'] },
+    sunny:      { bpm: 150, root: 55, sc: 'mayor', ch: '11451645', lead: 'brass', beat: 'rock', mel: ['1135-653', '5-313---', '4468-a86', '7-579---', '8-a-8-53', '6-8-6-31', '4-6-8-64', '5-7-9.7.'] },
+    marineford: { bpm: 138, root: 50, sc: 'minor', ch: '11671455', lead: 'brass', beat: 'march', mel: ['1-1.1235', '8---7-5-', '6-6.6568', '7---5-7-', '8-8.8789', 'b-a-8-6-', '9-9.7-5-', '5---7-9-'] },
+    wano:       { bpm: 126, root: 57, sc: 'minor', ch: '11664151', lead: 'pluck', beat: 'taiko', mel: ['1-235---', '6-532-3-', '6-8-6-5-', '6---5-3-', '8-6-8-9-', 'a-8-5-3-', '5-6-5-2-', '1---5.5.'] },
+    langit:     { bpm: 112, root: 60, sc: 'mayor', ch: '13456345', lead: 'flute', beat: 'soft', mel: ['5--3--5-', '7--5--3-', '8--6--8-', '9--7--5-', 'a--8--6-', '7--5--7-', '8--6--4-', '5---2---'] },
+    gunung:     { bpm: 152, root: 52, sc: 'minor', ch: '11671145', lead: 'square', beat: 'rock', mel: ['1.1.3.1.', '5-4-3-1-', '6.6.8.6.', '9-7-5-7-', '8.8.a.8.', 'c-b-a-8-', 'b-a-8-6-', '9-7-5---'] },
+    dressrosa:  { bpm: 128, root: 52, sc: 'frigia', ch: '12124121', lead: 'pluck', beat: 'latin', mel: ['1-343-1-', '2-464-2-', '5-653-1-', '6-4-6-8-', '8-9-8-6-', '5-653-5-', '6-5-4-2-', '1---3.5.'] },
+    wholecake:  { bpm: 134, root: 53, sc: 'mayor', ch: '16251625', lead: 'pluck', beat: 'latin', mel: ['1.3.5.3.', '6.8.a.8.', '9.b.9.6.', '7.9.7.5.', '8.a.c.a.', '8.6.3.6.', '4.6.9.6.', '5.7.9---'] },
+    punkhazard: { bpm: 142, root: 47, sc: 'minor', ch: '16371645', lead: 'square', beat: 'electro', mel: ['1585a585', '1686a686', '3575a575', '25759575', '1585a585', '1686a686', '4686b686', '52759575'] },
+    bos:        { bpm: 158, root: 48, sc: 'harmonik', ch: '11651465', lead: 'brass', beat: 'rock', mel: ['1.1.3-5-', '8-7-8-5-', '6.6.8-a-', '9-7-5-2-', '8.8.a-c-', 'b-a-8-6-', 'a-8-6-3-', '5-7-9-7-'] }
+};
+// Pola 16 langkah per birama: k = kick, s = snare, h = hi-hat, t = tom
+const BEATS = {
+    march:   { k: 'x.......x.......', s: '....x..x....x.xx', h: 'x...x...x...x...', t: '' },
+    rock:    { k: 'x..x..x.x..x....', s: '....x.......x..x', h: 'x.x.x.x.x.x.x.x.', t: '' },
+    soft:    { k: 'x.........x.....', s: '........x.......', h: '..x...x...x...x.', t: '' },
+    taiko:   { k: 'x.....x.x.......', s: '............x...', h: '', t: 'x..xx.x.x..xx.xx' },
+    latin:   { k: 'x..x..x.x..x..x.', s: '...x..x....x..x.', h: 'x.xxx.xxx.xxx.xx', t: '' },
+    electro: { k: 'x...x...x...x...', s: '....x.......x...', h: '..x...x...x...xx', t: '' }
+};
+const MUSIC_RATE = 32000;
+
+// Mandiri (tanpa variabel luar) karena dijalankan di Web Worker, jadi game tidak ikut tersendat.
+// Dua putaran: melodi, lalu versi lebih ramai. Ekor nada melingkar ke awal supaya sambungannya mulus.
+function synthSong(s, sc, B, SR) {
+    const e8 = 30 / s.bpm, bar = e8 * 8, len = Math.round(bar * 16 * SR), L = new Float32Array(len), R = new Float32Array(len);
+    const freq = deg => { const i = deg - 1; return 440 * Math.pow(2, (s.root + Math.floor(i / 7) * 12 + sc[((i % 7) + 7) % 7] - 69) / 12); };
+    // Tabel gelombang terbatas-pita: harmonik di atas "cut" diredam, jadi tidak ada desis alias
+    const TS = 512, tables = {};
+    const table = (type, f, cut) => {
+        const key = type + f.toFixed(1) + '|' + cut;
+        if (tables[key]) return tables[key];
+        const w = new Float32Array(TS + 1), top = Math.min(24, Math.floor(SR * 0.45 / f));
+        for (let k = 1; k <= top; k++) {
+            if (type === 'sine' && k > 1) break;
+            if ((type === 'square' || type === 'triangle') && k % 2 === 0) continue;
+            let a = type === 'sine' ? 1 : type === 'triangle' ? 0.81 * (k % 4 === 1 ? 1 : -1) / (k * k) : (type === 'square' ? 1.27 : 0.64) / k;
+            if (cut) a /= 1 + Math.pow(k * f / cut, 2);
+            for (let i = 0; i <= TS; i++) w[i] += a * Math.sin(2 * Math.PI * k * i / TS);
+        }
+        return tables[key] = w;
+    };
+    const note = (pan, type, f, t, d, v, { a = 0.01, sus = 0.6, cut = 0, vib = 0, echo = 0 } = {}) => {
+        const w = table(type, f, cut), n0 = Math.round(t * SR), n = Math.floor((d + (sus ? 0.2 : 0.35)) * SR), na = a * SR, nd = d * SR;
+        const kd = Math.exp(-1 / (SR * (sus ? 0.09 : Math.max(0.05, d * 0.45)))), kr = Math.exp(-1 / (SR * 0.035));
+        const gl = Math.min(1, 1 - pan), gr = Math.min(1, 1 + pan), step = f * TS / SR, ne = Math.round(e8 * 1.5 * SR);
+        let ph = 0, e = 0;
+        for (let i = 0; i < n; i++) {
+            if (i < na) e = i / na; else if (i < nd || !sus) e = sus + (e - sus) * kd; else e *= kr;
+            const fade = n - i < 160 ? (n - i) / 160 : 1;
+            ph += vib && i > 5000 ? step * (1 + vib * Math.min(1, (i - 5000) / 5000) * Math.sin(i * 33.9 / SR)) : step;
+            if (ph >= TS) ph -= TS;
+            const j = ph | 0, x = (w[j] + (w[j + 1] - w[j]) * (ph - j)) * e * v * fade, p = (n0 + i) % len;
+            L[p] += x * gl; R[p] += x * gr;
+            if (echo) { const q = (p + ne) % len; L[q] += x * echo; R[q] += x * echo * 0.5; }
+        }
+    };
+    let seed = 7;
+    const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 1073741823.5 - 1; };
+    // hi: true = desis tinggi (hi-hat, simbal), false = derau tengah (snare)
+    const hiss = (hi, t, d, v) => {
+        const n0 = Math.round(t * SR), n = Math.floor(d * SR), k = Math.exp(-6 / n);
+        let e = v, p1 = 0, p2 = 0;
+        for (let i = 0; i < n; i++) { const x = rnd(), y = hi ? x - 1.4 * p1 + 0.5 * p2 : (x + p1) * 0.7 - p2 * 0.3; p2 = p1; p1 = x; const z = y * e; e *= k; const p = (n0 + i) % len; L[p] += z; R[p] += z; }
+    };
+    const drop = (f0, f1, t, d, v) => {
+        const n0 = Math.round(t * SR), n = Math.floor(d * SR), k = Math.exp(-6 / n), kf = Math.pow(f1 / f0, 1 / (n * 0.6));
+        let e = v, f = f0, ph = 0;
+        for (let i = 0; i < n; i++) { ph += f / SR; if (f > f1) f *= kf; const z = Math.sin(ph * 6.28318) * e * Math.min(1, i / 40); e *= k; const p = (n0 + i) % len; L[p] += z; R[p] += z; }
+    };
+    const LEAD = {
+        brass: (o, f, t, d, v, ec) => { note(o, 'sawtooth', f, t, d, v * 1.0, { a: 0.02, cut: 2300, vib: 0.006, echo: ec }); note(o, 'sawtooth', f * 1.005, t, d, v * 0.65, { a: 0.02, cut: 1700 }); },
+        flute: (o, f, t, d, v, ec) => { note(o, 'triangle', f, t, d, v * 1.5, { a: 0.045, sus: 0.8, vib: 0.009, echo: ec }); note(o, 'sine', f * 2, t, d, v * 0.28, { a: 0.05 }); },
+        pluck: (o, f, t, d, v, ec) => { note(o, 'triangle', f, t, Math.max(d, 0.25), v * 1.9, { a: 0.004, sus: 0, echo: ec }); note(o, 'sawtooth', f, t, 0.16, v * 0.8, { a: 0.003, sus: 0, cut: 2600 }); },
+        square: (o, f, t, d, v, ec) => note(o, 'square', f, t, d, v * 0.62, { a: 0.006, sus: 0.5, cut: 2700, vib: 0.005, echo: ec })
+    }[s.lead];
+    const up = s.root < 50 ? 2 : 1, hi = s.root < 58 ? 2 : 1, dn = s.root >= 55 ? 0.5 : 1;
+
+    for (let b = 0; b < 16; b++) {
+        const t0 = b * bar, second = b >= 8, m = s.mel[b % 8], r = +s.ch[b % 8], fill = b % 8 === 7;
+        for (let i = 0; i < 8; i++) {
+            if (m[i] === '-' || m[i] === '.') continue;
+            let n = 1;
+            while (i + n < 8 && m[i + n] === '-') n++;
+            const d = n * e8 * 0.9, k = parseInt(m[i], 13), t = t0 + i * e8;
+            LEAD(0.12, freq(k) * hi, t, d, 0.2, 0.05);
+            if (second && s.beat !== 'electro') LEAD(-0.45, freq(k - 2) * hi, t, d, 0.075, 0);
+        }
+        // Bas
+        const br = r > 4 ? r - 7 : r, rf = freq(br) * dn, five = freq(br + 4) * dn, soft = s.beat === 'soft' || s.beat === 'taiko';
+        for (let i = 0; i < 8; i++) {
+            if (soft && i % 4 !== 0 && i !== 6 || s.beat === 'march' && i % 2) continue;
+            const f = s.beat === 'march' ? (i % 4 === 2 ? five : rf) : (s.beat === 'electro' && i % 2 ? rf * 2 : (i === 6 ? five : rf));
+            note(0, 'sawtooth', f, t0 + i * e8, e8 * (soft ? 1.8 : 0.8), 0.22, { cut: 620, sus: 0.7 });
+            note(0, 'sine', f, t0 + i * e8, e8 * (soft ? 1.8 : 0.8), 0.1, { sus: 0.7 });
+        }
+        // Akor: tahan lembut atau hentakan pendek
+        const tri = [r, r + 2, r + 4].map(x => freq(x > 8 ? x - 7 : x) * up);
+        if (soft || s.beat === 'electro') for (const f of tri) note(-0.22, 'triangle', f, t0, bar * 0.95, 0.075, { a: 0.12, sus: 0.8 });
+        else for (const i of (s.beat === 'march' ? [2, 6] : [0, 3, 6])) for (const f of tri) note(-0.25, 'sawtooth', f, t0 + i * e8, e8 * 0.55, 0.075, { cut: 1700, sus: 0.4 });
+        // Arpeggio di putaran kedua
+        if (second && s.beat !== 'electro') for (let i = 0; i < 8; i++) note(0.5, 'triangle', tri[[0, 1, 2, 1][i % 4]] * 2, t0 + i * e8, e8 * 0.8, 0.055, { a: 0.004, sus: 0 });
+        // Drum
+        for (let i = 0; i < 16; i++) {
+            const t = t0 + i * e8 / 2;
+            if (B.k[i] === 'x') drop(150, 46, t, 0.2, 0.42);
+            if (B.s[i] === 'x' || (fill && i > 11)) { hiss(false, t, 0.13, fill && i > 11 ? 0.12 + (i - 12) * 0.03 : 0.17); drop(230, 130, t, 0.08, 0.2); }
+            if (B.h[i] === 'x' && (second || i % 2 === 0)) hiss(true, t, i % 4 === 2 ? 0.07 : 0.035, 0.08);
+            if (B.t[i] === 'x') drop(i % 4 ? 150 : 105, i % 4 ? 80 : 55, t, 0.24, i % 4 ? 0.3 : 0.52);
+        }
+        if (b % 8 === 0) hiss(true, t0, 0.9, 0.1);
+    }
+    let sum = 0, peak = 0;
+    for (const d of [L, R]) for (let i = 0; i < len; i += 3) { const v = Math.abs(d[i]); sum += v * v; if (v > peak) peak = v; }
+    return { L, R, gain: Math.min(0.13 / Math.sqrt(sum / (len / 3 * 2)), 0.95 / peak) };
+}
+
+// Merender satu lagu di latar belakang; bila Worker diblokir, dirender langsung
+function renderSong(id) {
+    const s = SONGS[id], args = [s, SCALES[s.sc], BEATS[s.beat], MUSIC_RATE];
+    const pack = r => {
+        const buf = sfx.ctx.createBuffer(2, r.L.length, MUSIC_RATE);
+        buf.copyToChannel(r.L, 0); buf.copyToChannel(r.R, 1);
+        return { buf, dur: buf.duration, gain: r.gain };
+    };
+    return new Promise((done, fail) => {
+        const direct = () => setTimeout(() => { try { done(pack(synthSong(...args))); } catch (e) { fail(e); } }, 0);
+        try {
+            const url = URL.createObjectURL(new Blob([synthSong.toString() + ';onmessage=e=>{const r=synthSong(...e.data);postMessage(r,[r.L.buffer,r.R.buffer]);};'], { type: 'text/javascript' }));
+            const w = new Worker(url), end = () => { w.terminate(); URL.revokeObjectURL(url); };
+            w.onmessage = e => { end(); try { done(pack(e.data)); } catch (x) { fail(x); } };
+            w.onerror = () => { end(); direct(); };
+            w.postMessage(args);
+        } catch (e) { direct(); }
+    });
+}
+
+const music = {
+    cache: new Map(), cur: null, node: null, vol: -1, rate: 1, failed: false, endAt: 0,
+    want() {
+        const g = gameState, sc = g.screen;
+        if (sc === 'MENU') return advEl('advScreen').classList.contains('hidden') ? 'menu' : 'peta';
+        if (sc === 'VICTORY') { // beri tempat untuk lagu kemenangan dulu
+            if (!this.endAt) this.endAt = performance.now() + 3800;
+            return performance.now() < this.endAt ? null : (adv.active ? 'peta' : 'menu');
+        }
+        if (adv.active && ADV_STAGES[adv.stage].boss) return 'bos';
+        return SONGS[g.stage] ? g.stage : 'sunny';
+    },
+    level() {
+        const sc = gameState.screen;
+        if (!sfx.musicOn) return 0;
+        if (sc === 'PAUSED') return 0.22;
+        if (koOn()) return koScene.slam ? 0.4 : 0.06;   // hening saat pukulan terakhir
+        if (ultPause) return 0.16;
+        if (sc === 'MENU' || sc === 'VICTORY') return 0.6;
+        return 0.55;
+    },
+    load(id) {
+        if (this.cache.has(id)) return;
+        this.cache.set(id, null); // sedang dirender
+        renderSong(id).then(r => {
+            this.cache.set(id, r);
+            for (const k of [...this.cache.keys()]) if (this.cache.size > 4 && k !== id && k !== this.cur && this.cache.get(k)) this.cache.delete(k); // hemat memori
+        }).catch(() => { this.failed = true; });
+    },
+    stop() {
+        if (!this.node) return;
+        const t = sfx.ctx.currentTime, { src, g } = this.node;
+        g.gain.cancelScheduledValues(t); g.gain.setTargetAtTime(0, t, 0.12);
+        src.stop(t + 0.8); src.onended = () => g.disconnect();
+        this.node = null; this.cur = null;
+    },
+    update() {
+        if (gameState.screen !== 'VICTORY') this.endAt = 0;
+        const c = sfx.ctx;
+        if (!c || c.state !== 'running' || this.failed) return;
+        const v = this.level();
+        if (v !== this.vol) { this.vol = v; sfx.musicBus.gain.setTargetAtTime(v, c.currentTime, v < 0.2 ? 0.05 : 0.25); }
+        const id = sfx.musicOn ? this.want() : null;
+        if (id !== this.cur) {
+            const s = id && this.cache.get(id);
+            if (id && !s) { this.load(id); if (this.node && gameState.screen !== 'MENU') this.stop(); return; }
+            this.stop();
+            if (!id) return;
+            const src = c.createBufferSource(), g = c.createGain();
+            src.buffer = s.buf; src.loop = true; src.loopEnd = s.dur;
+            g.gain.setValueAtTime(0, c.currentTime); g.gain.linearRampToValueAtTime(s.gain, c.currentTime + 0.12);
+            src.connect(g); g.connect(sfx.musicBus); src.start();
+            this.node = { src, g }; this.cur = id; this.rate = 1;
+        }
+        // Genting (darah tipis / waktu hampir habis): musik sedikit lebih cepat
+        const tense = gameState.screen === 'FIGHT' && (gameState.timer <= 15 || Math.min(player1.hp / player1.maxHp, player2.hp / player2.maxHp) < 0.22);
+        const rate = tense ? 1.09 : (gameState.screen === 'FIGHT' || gameState.screen === 'PAUSED' ? this.rate : 1);
+        if (this.node && rate !== this.rate) { this.rate = rate; this.node.src.playbackRate.setTargetAtTime(rate, c.currentTime, 0.3); }
+    }
+};
+
+// Mengamati petarung tiap tick: langkah, lompat, mendarat, dash, HAKI penuh, dan status
+function audioTick() {
+    if (gameState.screen !== 'FIGHT') { player1.snd = player2.snd = null; return; }
+    for (const f of [player1, player2]) {
+        const o = f.snd, moved = o ? o.dist + Math.abs(f.x - o.x) : 0;
+        const n = f.snd = { g: f.isGrounded, vy: f.vy, st: f.state, x: f.x, haki: f.haki, status: f.statusTimer, stag: f.staggerTimer, dist: 0 };
+        if (!o || f.hp <= 0) continue;
+        if (f.state === 'JUMP' && f.vy > 6 && (o.g || o.vy < f.vy - 5)) sfx.playJump(!o.g);
+        else if (f.isGrounded && !o.g && f.state !== 'KNOCKDOWN') sfx.playLand(CHARACTER_ROSTER[f.id].heavy ? 1.5 : 1);
+        if (f.state === 'DASH' && o.st !== 'DASH') sfx.playDash();
+        if (f.state === 'BLOCK' && o.st !== 'BLOCK' && o.st !== 'HURT') sfx.playGuard();
+        if (f.state === 'RUN' && f.isGrounded) { if (moved > 92) sfx.playStep(CHARACTER_ROSTER[f.id].heavy ? 2 : 1); else n.dist = moved; }
+        if (f.haki >= 100 && o.haki < 100) sfx.playHakiFull();
+        if (f.statusTimer > (o.status || 0) + 5) { if (f.statusKind === 'freeze') sfx.playIce(); else sfx.playStun(); }
+        if (f.staggerTimer > (o.stag || 0) + 20) sfx.playStun();
+    }
+    if (gameState.timer <= 10 && gameState.timer > 0 && gameState.timerAccumulator === 0 && !gameState.hitstop) sfx.playTick(gameState.timer <= 3);
+}
+
+// --- Tombol suara (HUD, menu, dan jeda) ---
+function sndRefresh() {
+    const any = sfx.enabled || sfx.musicOn;
+    document.getElementById('soundToggleBtn').textContent = any ? '🔊' : '🔇';
+    document.querySelectorAll('.snd-btn').forEach(b => {
+        const m = b.dataset.snd === 'music', on = m ? sfx.musicOn : sfx.enabled;
+        b.textContent = `${m ? '🎵 Musik' : '💥 Efek'}: ${on ? 'Nyala' : 'Mati'}`;
+        b.setAttribute('aria-pressed', on);
+        b.style.opacity = on ? 1 : 0.6;
+    });
+}
+document.querySelectorAll('.snd-btn').forEach(b => b.addEventListener('click', () => {
+    if (b.dataset.snd === 'music') sfx.musicOn = !sfx.musicOn; else sfx.enabled = !sfx.enabled;
+    sfx.store(); sndRefresh();
+}));
+// Peramban baru mengizinkan suara setelah sentuhan / tombol pertama
+for (const ev of ['pointerdown', 'touchend', 'keydown']) window.addEventListener(ev, () => sfx.init(), { passive: true, capture: true });
+document.addEventListener('click', e => { if (e.target.closest && e.target.closest('button') && !e.target.closest('.touch-pad-btn')) sfx.playClick(); });
+document.addEventListener('visibilitychange', () => {
+    if (!sfx.ctx) return;
+    if (document.hidden) sfx.ctx.suspend().catch(() => {}); else sfx.ctx.resume().catch(() => {});
+});
+sndRefresh();
 
 // --- INISIALISASI CANVAS & VARIABEL GLOBAL ---
 const canvas = document.getElementById('gameCanvas');
@@ -1287,6 +1559,7 @@ let ultPause = null;
 function startUltPause(f) {
     ultPause = { f, t: 0 };
     triggerHitstop(ULT_PAUSE_FRAMES);
+    sfx.playUltCharge();
 }
 
 function drawUltPause() {
@@ -1837,6 +2110,7 @@ class Fighter {
             if (!kit2) return false;
             if (this.haki < SKILL2_COST) {
                 spawnFloatingText(this.x, this.getGroundY() - this.y - 125, 'HAKI KURANG!', '#94a3b8', 0.85);
+                sfx.playDeny();
                 return true;
             }
             this.haki -= SKILL2_COST;
@@ -1851,6 +2125,7 @@ class Fighter {
         if (type === 'SKILL1') {
             if (this.haki < 20) {
                 spawnFloatingText(this.x, this.getGroundY() - this.y - 125, 'HAKI KURANG!', '#94a3b8', 0.85);
+                sfx.playDeny();
                 return true;
             }
             this.haki -= 20;
@@ -1959,7 +2234,7 @@ class Fighter {
         if (type === 'THROW') {
             this.beginNormal('THROW', 34);
             this.vx = this.facing * 4;
-            sfx.playPunch(false);
+            sfx.playWhoosh(false);
             return true;
         }
 
@@ -2021,7 +2296,7 @@ class Fighter {
                 });
             }
         }
-        if (KICKS[move] && this.id !== 'sanji' && this.id !== 'ace') sfx.playPunch(heavy);
+        if (KICKS[move] && this.id !== 'sanji' && this.id !== 'ace') sfx.playWhoosh(heavy);
         else this.basicSound(heavy);
         return true;
     }
@@ -2042,8 +2317,8 @@ class Fighter {
         if (this.id === 'zoro' || this.id === 'law') sfx.playSlash(big);
         else if (this.id === 'ace') sfx.playFireBurst();
         else if (this.id === 'nami') sfx.playLightning();
-        else if (CHAR_KITS[this.id]) CHAR_KITS[this.id].basicSfx(big);
-        else sfx.playPunch(big);
+        else if (CHAR_KITS[this.id]) { sfx.swing = true; CHAR_KITS[this.id].basicSfx(big); sfx.swing = false; }
+        else sfx.playWhoosh(big);
     }
 
     // Melompat mengejar lawan yang baru dilempar ke udara
@@ -2589,7 +2864,7 @@ function applyHit(attacker, defender, damage, knockback, isHeavy, isUltimate = f
             defender.hitZone = hitZoneOf(attacker, isRanged);
             triggerHitstop(3);
             spawnImpact('ring', hitX, hitY, { size: 55, color: '#7dd3fc', life: 10, width: 4 });
-            sfx.playHakiClash(false);
+            sfx.playBlock(defender.id);
             triggerShake(4, 6);
             spawnParticles(hitX, hitY, 12, {
                 colors: ['#38bdf8', '#ffffff'],
@@ -2693,6 +2968,8 @@ function applyHit(attacker, defender, damage, knockback, isHeavy, isUltimate = f
     attacker.comboCounter = comboHits;
     attacker.comboDamage = comboHits > 1 ? attacker.comboDamage + damage : damage;
     attacker.comboDisplayTimer = 95;
+    sfx.playHit(damage, isHeavy, comboHits, (GUARDS[attacker.id] || [])[0] === 'blade' && attacker.id !== 'nami');
+    if (comboHits === 8) sfx.playCrowd(0.2, 1.6);
     if (attacker === player1) {
         gameState.p1MaxCombo = Math.max(gameState.p1MaxCombo, attacker.comboCounter);
     } else {
@@ -2700,8 +2977,7 @@ function applyHit(attacker, defender, damage, knockback, isHeavy, isUltimate = f
     }
 
     if (isUltimate) {
-        sfx.playFireBurst();
-        sfx.playHakiClash(false);
+        sfx.playUltHit();
         triggerHitstop(12);
         triggerShake(18, 22);
         triggerFlash(CHARACTER_ROSTER[attacker.id].themeColor, 0.5);
@@ -7697,7 +7973,7 @@ function takeItem(f, it) {
         const heal = Math.min(MEAT_HEAL, f.maxHp - f.hp);
         f.hp += heal;
         f.displayHp = Math.max(f.displayHp, f.hp);
-        sfx.playPickup(false);
+        sfx.playHeal();
         spawnFloatingText(f.x, y - 150, `DAGING! +${heal} HP`, '#4ade80', 1.15);
         spawnParticles(f.x, y - 60, 16, { colors: ['#4ade80', '#bbf7d0', '#ffffff'], speedMin: 1, speedMax: 6 });
         return;
@@ -7707,7 +7983,7 @@ function takeItem(f, it) {
         f.hp += heal;
         f.displayHp = Math.max(f.displayHp, f.hp);
         f.haki = Math.min(100, f.haki + CANDY_HAKI);
-        sfx.playPickup(false);
+        sfx.playHeal();
         spawnFloatingText(f.x, y - 150, `COTTON CANDY! ${heal ? `+${heal} HP ` : ''}+${CANDY_HAKI} HAKI`, '#f9a8d4', 1.05);
         spawnParticles(f.x, y - 60, 16, { colors: ['#f9a8d4', '#bae6fd', '#ffffff'], speedMin: 1, speedMax: 6 });
         return;
@@ -7732,7 +8008,8 @@ function takeItem(f, it) {
 // Peti jebakan: pusing, beku, bom, atau lambat. Tidak pernah menjatuhkan petarung sampai K.O.
 function springTrap(f) {
     const y = f.getGroundY() - f.y, kind = ['dizzy', 'freeze', 'bomb', 'slow'][Math.floor(Math.random() * 4)];
-    sfx.playPunch(true);
+    sfx.playTrap();
+    if (kind === 'bomb') sfx.playBomb(); else if (kind === 'slow') sfx.playSlow();
     triggerShake(6, 8);
     spawnParticles(f.x, y - 40, 20, { colors: ['#a855f7', '#4c1d95', '#e9d5ff'], speedMin: 1, speedMax: 6, type: 'smoke' });
     if (kind === 'slow') {
@@ -11584,6 +11861,7 @@ function startMatch() {
     cancelBanner();
     releaseAllKeys();
     sfx.init();
+    if (sfx.ctx && sfx.musicOn) music.load(adv.active && ADV_STAGES[adv.stage].boss ? 'bos' : gameState.stage);
     player1.setCharacter(gameState.p1Char);
     player2.setCharacter(gameState.p2Char);
 
@@ -11641,7 +11919,9 @@ function startRound() {
     document.getElementById('roundBadge').textContent = `RONDE ${gameState.round}`;
     updateHUD();
 
+    sfx.playGong();
     showBanner(`RONDE ${gameState.round}`, 1000, () => {
+        sfx.playFight();
         showBanner('FIGHT!!', 650, () => {
             gameState.screen = 'FIGHT';
         });
@@ -11682,14 +11962,14 @@ function endRound(winner) {
 
 function advVictory() {
     gameState.screen = 'VICTORY';
-    if (gameState.p1Wins > gameState.p2Wins) sfx.playVictory();
+    if (gameState.p1Wins > gameState.p2Wins) sfx.playVictory(); else sfx.playLose();
     document.getElementById('touchControls').classList.add('hidden');
     advFinish();
 }
 
 function showVictoryScreen() {
     gameState.screen = 'VICTORY';
-    sfx.playVictory();
+    if (gameState.mode === 'SOLO' && gameState.p1Wins < gameState.p2Wins) sfx.playLose(); else sfx.playVictory();
     document.getElementById('touchControls').classList.add('hidden');
     const modal = document.getElementById('victoryModal');
     modal.classList.remove('hidden');
@@ -11749,6 +12029,7 @@ document.getElementById('resumeBtn').addEventListener('click', resumeGame);
 document.getElementById('pauseRestartBtn').addEventListener('click', () => { closePauseMenu(); startMatch(); });
 
 function gameLoop(timestamp) {
+    music.update();
     if (gameState.screen === 'PAUSED') {
         if (pauseRedraw) { pauseRedraw = false; gameTick(); }
         lastTimestamp = timestamp;
@@ -11823,6 +12104,7 @@ function gameTick() {
         player1.y = player2.y = 0;
     }
 
+    audioTick();
     // Selama hitstop buffer input tidak berkurang, jadi tombol yang ditekan saat hitstop tetap terbaca
     if (!inHitstop) tickInputBuffer();
 
@@ -11931,8 +12213,6 @@ function buildCharacterSelectUI() {
         drawCharacterPortraitOnCanvas(card.querySelector('canvas'), char.id);
 
         card.addEventListener('click', () => {
-            sfx.init();
-            sfx.playPunch(false);
             if (gameState.selectingSlot === 'P1') {
                 gameState.p1Char = char.id;
                 setSelectingSlot('P2');
@@ -12094,9 +12374,9 @@ document.getElementById('menuBtn').addEventListener('click', () => {
     document.getElementById('mainMenu').classList.remove('hidden');
 });
 
-document.getElementById('soundToggleBtn').addEventListener('click', (e) => {
-    sfx.enabled = !sfx.enabled;
-    e.target.textContent = sfx.enabled ? '🔊' : '🔇';
+document.getElementById('soundToggleBtn').addEventListener('click', () => {
+    sfx.enabled = sfx.musicOn = !(sfx.enabled || sfx.musicOn);
+    sfx.store(); sndRefresh();
 });
 
 // =====================================================================
@@ -12239,7 +12519,7 @@ function advRender(scroll) {
         b.disabled = !open;
         b.setAttribute('aria-label', `Pulau ${i + 1}, ${s.island}${open ? '' : ', terkunci'}`);
         b.innerHTML = `<b>${open ? (s.boss ? '👑 ' : '') + (i + 1) : '🔒'}</b>${sv.stars[i] ? advStars(sv.stars[i]) : ''}`;
-        b.addEventListener('click', () => { sfx.init(); sfx.playPunch(false); adv.sel = i; advRender(); });
+        b.addEventListener('click', () => { adv.sel = i; advRender(); });
         map.appendChild(b);
     });
     if (scroll) { const box = advEl('advMapBox'); box.scrollLeft = ADV_STAGES[adv.sel].at[0] - box.clientWidth / 2; }
@@ -12311,7 +12591,7 @@ function advShowResult(s, won, stars, goals, first) {
             b.addEventListener('click', () => {
                 if (!adv.save.pending) return;
                 adv.save.gift = k; adv.save.pending = false; advStore();
-                sfx.playHakiClash(true);
+                sfx.playPickup(true);
                 advEl('advGiftBox').classList.add('hidden'); advEl('advResBtns').classList.remove('hidden');
                 advEl('advResText').textContent = `Hadiah untuk 1 pertarungan berikutnya: ${q.icon} ${q.desc}!`;
             });
